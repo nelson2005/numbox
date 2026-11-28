@@ -39,9 +39,10 @@ on:
     # skips a reviewable pull request.
     #
     # Before adopting: check that no REQUIRED status check depends on this
-    # workflow. A trigger-level filter reports no check at all, unlike a
-    # job-level `if:` which reports "skipping", so a required check would leave
-    # such a pull request unmergeable forever.
+    # workflow. When a trigger-level filter skips the workflow, its checks stay
+    # "Pending", and a pull request that requires them cannot merge. A job that
+    # a job-level `if:` skips reports "skipped", which GitHub counts as passing,
+    # so it does not block a merge even when the check is required.
     # Nested `.github/` directories exist: nelson2005/config#75 changed only
     # `.github/workflows/...` and `templates/.github/workflows/...`, the action
     # excluded both, and the run reported a finding from the empty diff. Both
@@ -49,11 +50,11 @@ on:
     # `**.md` here and `*.md` in `exclude-patterns` both match a path that ends
     # in `.md`. Markdown is prose, which this reviewer is not asked to review.
     # A generated lock file is a list of hashes that no reviewer is meant to
-    # read. `*.lock` excludes `uv.lock` and `scripts/panel/litellm.lock` and
-    # keeps `scripts/lockfile.py`. The two npm-style lock files do not end in
-    # `.lock`, so both lists give them a `**/` prefix. The entries here prevent
-    # a pull request that changes only lock files from being sent to the model
-    # as an empty diff.
+    # read. `*.lock` excludes a path such as `uv.lock` or `tools/deps.lock` and
+    # keeps one such as `lockfile.py`. The two npm-style lock files do not end
+    # in `.lock`, so both lists give them a `**/` prefix. The entries here
+    # prevent a pull request that changes only lock files from being sent to the
+    # model as an empty diff.
     paths-ignore:
       - 'docs/**'
       - '**.md'
