@@ -4,42 +4,64 @@ on:
     types: [opened, reopened, synchronize]
     # Without this the job starts on a pull request whose every changed file is
     # excluded below, `exclude-patterns` reduces the diff to nothing, and the
-    # action sends the empty diff to the model regardless: its log reads
-    # "Review content length: 0" against a 432 token prompt, which is the system
-    # prompt alone. The model is still bound by the strict output format, so it
-    # fills the format with invented findings. Both numbox#105 and numbox#106
-    # drew a review citing paths this repository has never contained, each one
-    # assembled from the defect categories listed in the system prompt. The same
-    # action on a real diff sent 41 KB and cited a real file and line, so the
-    # model is not at fault and there is no empty-diff guard in the action to
-    # turn on. Not running is the guard.
+    # action sends the empty diff to the model regardless. Measured on numbox:
+    # nine runs between nelson2005/numbox#99 and #107 logged "Review content
+    # length: 0" against a 432 token prompt, the system and user prompts with no
+    # diff. Two returned "No issues found.". Seven returned invented findings:
+    # the model is still bound by the strict output format, so it filled the
+    # format from the defect categories the prompt lists. Given a real diff the
+    # same action cited a real file and line, so the model is not at fault and
+    # the action has no empty-diff guard to enable. Not running is the guard.
+    # `max-length` does not cover it: that SKIPS an over-long diff and says
+    # nothing about an empty one.
     #
-    # Keeping this "in step with `exclude-patterns`" is not a matter of copying
-    # the list across: the two dialects differ, and the action's is stranger
-    # than it looks. It joins the patterns into ONE awk regex, but the grouping
-    # parentheses in its own source are nushell interpolation and never reach
-    # awk, so the alternation binds at the top level and ONLY THE FIRST PATTERN
-    # carries the `^diff --git a/` anchor. Every later pattern matches at any
-    # depth. Verified against the pinned action by replaying its regex over a
-    # real diff.
+    # The action joins `exclude-patterns` into one awk regex,
+    # `^diff --git a/(p1|p2|...) b/`, so each pattern must match a whole path.
+    # It converts every `**/` into an optional run of directories, and every
+    # other `*` or `**` into `.*`, which also matches `/`. `docs/**` therefore
+    # matches the root `docs/` only. `*.md` and `*.lock` match a path that ends
+    # in `.md` or `.lock` at any depth. A pattern that names a file or a
+    # directory matches it at the root only, and at any depth when it starts
+    # with `**/`. The order of the list does not matter. Each of these was
+    # tested by running the pinned action's own code over a list of paths.
+    # A path that git quotes in the diff header, such as one with a character
+    # outside ASCII, a `"` or a `\`, is the exception: no pattern matches it,
+    # and the file stays in the diff.
     #
-    # The ORDER of `exclude-patterns` is therefore significant:
-    #   `docs/**` is FIRST, so it stays root-anchored and agrees with the
-    #   root-anchored `docs/**` here. KEEP IT FIRST. Demote it and it starts
-    #   excluding a nested `docs/` that GitHub will not skip, which is an empty
-    #   diff and an invented review.
-    #   `.github/**` is not first, so it matches `.github/` at ANY depth.
-    #   This repository has no nested `.github/`, so the single entry below
-    #   suffices; add `**/.github/**` if one is ever introduced.
+    # Every path that `exclude-patterns` drops must also be ignored here.
+    # Otherwise a pull request that changes only such paths is sent to the
+    # model as an empty diff. One case is not covered by this list: a pull
+    # request that only renames a file out of one of these paths. GitHub
+    # checks the new path, the action matches the old path, and the action
+    # sends an empty diff. The list here may be broader: a pull request that
+    # also changes a reviewable file is still reviewed, and the action removes
+    # the other paths from its diff. A list here that is too broad silently
+    # skips a reviewable pull request.
     #
-    # Drift is otherwise asymmetric: too narrow here and an empty diff reaches
-    # the model again; too broad and a reviewable pull request is skipped in
-    # silence. A pull request that also touches something reviewable still
-    # runs, and `exclude-patterns` strips the rest from its diff.
+    # Before adopting: check that no REQUIRED status check depends on this
+    # workflow. A trigger-level filter reports no check at all, unlike a
+    # job-level `if:` which reports "skipping", so a required check would leave
+    # such a pull request unmergeable forever.
+    # Nested `.github/` directories exist: nelson2005/config#75 changed only
+    # `.github/workflows/...` and `templates/.github/workflows/...`, the action
+    # excluded both, and the run reported a finding from the empty diff. Both
+    # lists therefore name `**/.github/**`.
+    # `**.md` here and `*.md` in `exclude-patterns` both match a path that ends
+    # in `.md`. Markdown is prose, which this reviewer is not asked to review.
+    # A generated lock file is a list of hashes that no reviewer is meant to
+    # read. `*.lock` excludes `uv.lock` and `scripts/panel/litellm.lock` and
+    # keeps `scripts/lockfile.py`. The two npm-style lock files do not end in
+    # `.lock`, so both lists give them a `**/` prefix. The entries here prevent
+    # a pull request that changes only lock files from being sent to the model
+    # as an empty diff.
     paths-ignore:
       - 'docs/**'
       - '**.md'
       - '.github/**'
+      - '**/.github/**'
+      - '**.lock'
+      - '**/package-lock.json'
+      - '**/pnpm-lock.yaml'
 
 permissions:
   pull-requests: write
@@ -47,11 +69,18 @@ permissions:
 
 jobs:
   review:
-    # 10 minutes was not enough: on a ~46 KB diff the job spent the whole budget waiting on a single
-    # /chat/completions call and was killed mid-request, so the review never ran. The action exposes
-    # no per-request timeout, and its `max-length` input SKIPS the review (exiting success) rather
-    # than truncating, which would hide the problem behind a green check.
-    # Actions minutes are free on this public repo, so a longer wait costs only wall clock.
+    # Action v1.21 used nushell 0.114.1, and its awk filter step hung once the filter's output
+    # exceeded 64 KiB, the size of a pipe buffer. Such a run sent no request, and the job ran until
+    # it reached this limit unless it was canceled. On nelson2005/numbox, every run whose log stops
+    # at that step had more than 65 KB remaining after `exclude-patterns`, and every run that sent a
+    # request had at most 65 KB. v1.22 uses nushell 0.117.0, and its filter step processes about
+    # 128 KiB in 5 ms.
+    #
+    # Measured: on a ~46 KB diff this action spent over 10 minutes waiting on a single
+    # /chat/completions call. Capped too tightly the job is killed mid-request and no review runs;
+    # left uncapped it can burn the 360-minute default. The action exposes no per-request timeout,
+    # and its `max-length` input SKIPS the review (exiting success) rather than truncating, which
+    # would hide the problem behind a green check.
     #
     # Restricted to same-repo pull requests. `pull_request_target` fires for a pull request from
     # a fork too, and nothing gates the author: the action's own `allowed-associations` check runs
@@ -68,11 +97,13 @@ jobs:
       HAS_CHAT_TOKEN: ${{ secrets.CHAT_TOKEN != '' }}
     steps:
       - if: env.HAS_CHAT_TOKEN == 'true'
-        uses: hustcer/deepseek-review@eccde2e9781008d795e366b951e313e37af88dd5 # v1.21
+        uses: hustcer/deepseek-review@15a228bf15e01ef1f4d195eab4febbd7809dd2ed # v1.22
         with:
           chat-token: ${{ secrets.CHAT_TOKEN }}
           model: deepseek-v4-pro
-          exclude-patterns: 'docs/**,*.md,CLAUDE.md,docs/plans/**,.github/**'
+          # No `temperature`: v1.22 leaves it out of the request when unset, so DeepSeek's
+          # default of 1.0 applies. v1.21 sent 0.3.
+          exclude-patterns: 'docs/**,*.md,CLAUDE.md,**/.github/**,**/package-lock.json,**/pnpm-lock.yaml,*.lock'
           sys-prompt: |
             You are a senior code reviewer. Your sole job is to surface defects
             in the diff. A defect is one of:
