@@ -13,13 +13,16 @@ function and its options. Four rules apply with ``fold_named``. A module attribu
 folded by its content or by its name, and one that holds an ``@intrinsic`` of the user's leaves its reader without a
 fingerprint. A module attribute that holds a numba type or a dtype object is folded by the identity of the type. A
 helper without a fingerprint leaves its caller without one. The text of a dispatcher holds the types that it was
-declared with. The tests state each rule, and that the text without ``fold_named`` does not change. The last tests cover
+declared with. The tests state each rule, and that the text without ``fold_named`` does not change. With
+``fold_module_attrs``, the best-effort fingerprint folds module attributes as well, with a placeholder for a value
+without a fingerprint. The last tests cover
 ``_opaque_values_match`` and the ``@proxy`` aliases that a collision retires. The tests that need a C math library skip
 if ``open_libm`` finds none.
 """
 import abc
 import cmath
 import collections
+import ctypes
 import enum
 import heapq
 import importlib.util
@@ -33,14 +36,16 @@ import numba
 import numpy as np
 import pytest
 from numba import deferred_type, float32, float64, guvectorize, njit, stencil, vectorize
+from numba.core.compiler import Compiler
 from numba.core.types import ExternalFunction
 from numba.extending import intrinsic
 
 from numbox.utils import clock, fingerprint, lowlevel
 from numbox.utils.fingerprint import (
-    _ABSENT_ALIASES, _MAX_REPR_INT_BITS, _Unfingerprintable, _canon_value, _fingerprint_function,
-    _fingerprint_function_best_effort, _fingerprint_module_attrs, _loaded_global_names, _named_value_text,
-    _opaque_values_match, _referenced_global_names,
+    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _FOLD_NAMED_FOR_DIGEST, _MAX_REPR_INT_BITS, _Unfingerprintable,
+    _canon_value,
+    _fingerprint_function, _fingerprint_function_best_effort, _fingerprint_module_attrs, _identity_text,
+    _loaded_global_names, _named_value_text, _opaque_values_match, _referenced_global_names,
 )
 from test.auxiliary_utils import open_libm
 
@@ -246,6 +251,139 @@ def test_the_fold_runs_no_code_of_a_str_subclass_or_of_an_odd_module(monkeypatch
         plain.SCALE = value
         folded = _fingerprint_module_attrs({"SCALE"}, {"plain": plain}, set(), True)
         assert folded == _fingerprint_module_attrs({"SCALE"}, {"plain": plain}, set()) == ";module_attrs=[plain.SCALE=2.0]"
+
+
+def test_a_function_of_the_main_script_has_one_module_name_in_the_program_and_in_its_workers():
+    """``_module_name`` gives ``__main__`` for a function of ``__mp_main__``, and ``__module__`` for any other.
+
+    A worker that ``multiprocessing`` starts with ``spawn`` imports the main script as ``__mp_main__``. Both
+    fingerprints of a function of the script hold the name of its module, and each is the same text in the program
+    and in the worker. A program that imports the script as a module computes another text.
+    """
+    from numbox.core.cache_key import _module_name
+
+    def defined_in(name):
+        return _make("def f(x):\n    return x + 1.0\n", __name__=name)
+
+    names = ("__main__", "__mp_main__", "tool")
+    assert [_module_name(defined_in(name)) for name in names] == ["__main__", "__main__", "tool"]
+    for text_of in (lambda f: _fingerprint_function(f, set()), fingerprint._fingerprint_function_best_effort):
+        script, worker, importer = [text_of(defined_in(name)) for name in names]
+        assert script == worker != importer
+        assert "(__main__:f;" in script and "(tool:f;" in importer
+
+
+@pytest.mark.parametrize("fold_named", [True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_a_function_that_reads_the_main_script_as_a_value_has_one_text_in_the_program_and_in_its_workers(fold_named):
+    """A function of the main script that reads the script's own module has one text in the program and in a worker.
+
+    The global ``THIS`` of the script holds the module of the script, which a ``spawn`` worker names ``__mp_main__``.
+    numbox reads the name of that module in three places, and it uses ``__main__`` for the worker in each. The first
+    is the text of the global. The other two decide whether the text holds the attribute ``THIS`` of the module: the
+    name of the module that holds the attribute and the name of the module that the attribute holds. The attribute
+    holds its own module, so the text leaves it out in the program, and it must leave it out in the worker too. A
+    program that imports the script as the module ``tool`` computes another text.
+    """
+    texts = []
+    for name in ("__main__", "__mp_main__", "tool"):
+        module = types.ModuleType(name)
+        module.THIS, module.TEN = module, 10.0
+        exec("def f(x):\n    return x + THIS.TEN\n", vars(module))  # nosec B102 - a fixed snippet
+        texts.append(_fingerprint_function(module.f, set(), fold_named))
+    script, worker, importer = texts
+    assert script == worker != importer
+    assert ";globals=[THIS=module(__main__)];module_attrs=[THIS.TEN=10.0])" in script
+    assert ";globals=[THIS=module(tool)];module_attrs=[THIS.TEN=10.0])" in importer
+
+
+@pytest.mark.parametrize("named", [
+    lambda script: (float64(float64), {"cache": True, "pipeline_class": script.Pipeline}),
+    lambda script: (float64(float64, numba.types.Omitted(script)), None),
+    lambda script: (float64(float64, numba.types.Omitted(script.Pipeline)), None),
+], ids=["a class in a jit option", "the module in the signature", "a class in the signature"])
+def test_a_function_whose_signature_or_jit_options_name_the_main_script_has_one_alias_in_its_workers(named):
+    """The alias does not depend on the name of the main script's module in the signature or in the jit options.
+
+    A worker that ``multiprocessing`` starts with ``spawn`` imports the main script as ``__mp_main__``. numba's text of
+    the signature names the module for ``Omitted`` over the module or over a class of the script. Python's text of the
+    jit options names it for a ``pipeline_class`` that the script defines. numbox hashes both texts into the alias, so
+    it puts ``__main__`` in place of ``__mp_main__`` in each. A program that imports the script as the module ``tool``
+    computes another alias.
+    """
+    from numbox.core.proxy.proxy import _stable_cfunc_alias
+
+    source = "class Pipeline:\n    pass\n\n\ndef f(x):\n    return x + 1.0\n"
+    aliases = []
+    for name in ("__main__", "__mp_main__", "tool"):
+        script = types.ModuleType(name)
+        exec(source, vars(script))  # nosec B102 - a fixed snippet
+        aliases.append(_stable_cfunc_alias(script.f, *named(script)))
+    in_the_program, in_a_worker, in_an_importer = aliases
+    assert in_the_program == in_a_worker != in_an_importer
+
+
+def test_the_attribute_paths_are_what_the_code_reads_on_a_global_or_a_closure_variable():
+    """``_attribute_paths`` returns the dotted paths that follow the load of a global or of a closure variable.
+
+    An attribute that the code reads on a local variable or on a parameter is not in the result. A path in a nested code
+    object, here a generator expression, is in the result. The last function reads 300 other attributes first, so that
+    CPython puts an ``EXTENDED_ARG`` between the load of the global and the load of its attribute.
+    """
+    from numbox.utils.fingerprint import _attribute_paths
+
+    outer = types.ModuleType("outer")
+
+    def reads(x, items):
+        local = np
+        return (np.linalg.norm(x) + math.sqrt(x) + local.pi + x.real + outer.deep.value
+                + sum(math.e for _ in items))
+
+    assert _attribute_paths(reads.__code__) == {
+        "np.linalg", "np.linalg.norm", "math.sqrt", "outer.deep", "outer.deep.value", "math.e"}
+    wide = _make("def f(v):\n    return " + " + ".join(f"v.a{n}" for n in range(300)) + " + np.far.away\n", np=np)
+    assert _attribute_paths(wide.__code__) == {"np.far", "np.far.away"}
+
+
+def test_a_module_attribute_behind_a_module_level_getattr_is_folded_as_the_code_reads_it():
+    """In a module that has a ``__getattr__``, each fingerprint reads what the code reads directly on the module.
+
+    The module stores ``LATER`` at the first access. The fold reads it as numba does when it compiles the code, so
+    the text is the same before and after the module holds the attribute. The fold does not call the ``__getattr__``
+    with a name that is only in ``co_names``. It leaves out an attribute that the code does not read on the module,
+    although the module holds it.
+    """
+    asked = []
+
+    def store_and_return(name):
+        asked.append(name)
+        setattr(lazy, name, 3.0)
+        return 3.0
+
+    lazy = types.ModuleType("lazy")
+    lazy.EAGER, lazy.OTHER = 2.0, 5.0
+    lazy.__getattr__ = store_and_return
+    names, paths = {"EAGER", "LATER", "OTHER", "real"}, {"lazy.EAGER", "lazy.LATER"}
+    for moment in ("before the module holds the attribute", "after it"):
+        assert _fingerprint_module_attrs(names, {"lazy": lazy}, set(), True, paths=paths) == (
+            ";module_attrs=[lazy.EAGER=2.0;lazy.LATER=3.0]"), moment
+    assert asked == ["LATER"]
+    assert _fingerprint_module_attrs(names, {"lazy": lazy}, set(), True) == ""
+
+    def provide(name):
+        setattr(scales, name, 4.0)
+        return 4.0
+
+    scales = types.ModuleType("scales")
+    scales.__getattr__ = provide
+
+    def reader(x):
+        return scales.SCALE * x
+
+    first = _fingerprint_function(reader, set(), True)
+    assert ";module_attrs=[scales.SCALE=4.0]" in first and _fingerprint_function(reader, set(), True) == first
+    # The weaker fingerprint, which an alias falls back to, reads the module in the same way.
+    weaker = fingerprint._fingerprint_function_best_effort(reader, fold_module_attrs=True)
+    assert ";module_attrs=[scales.SCALE=4.0]" in weaker
 
 
 def test_a_function_that_reads_a_named_function_by_a_bare_name_has_no_fingerprint():
@@ -650,7 +788,8 @@ def test_data_that_holds_a_caller_of_a_helper_without_a_fingerprint_leaves_its_r
             _fingerprint_function(f, set(), fold_named=True)
         assert "helpers.OPS=" in _fingerprint_function(f, set())
 
-    # Data that has no text without fold_named either is left out, and its reader keeps its fingerprint.
+    # Data that has no text without fold_named either, such as a tuple that holds a numba type, is left out, and its
+    # reader keeps its fingerprint.
     helpers.OPS = (float64, op)
     assert "module_attrs" not in _fingerprint_function(f, set(), fold_named=True)
     assert "module_attrs" not in _fingerprint_function(f, set())
@@ -1287,9 +1426,9 @@ def test_the_best_effort_walk_enters_the_definition_of_each_intrinsic_of_the_use
     entered = collections.Counter()
     original = fingerprint._fingerprint_function_best_effort
 
-    def counting(func, opaque=None, walked=None):
+    def counting(func, opaque=None, walked=None, **options):
         entered[func.__name__] += 1
-        return original(func, opaque, walked)
+        return original(func, opaque, walked, **options)
 
     monkeypatch.setattr(fingerprint, "_fingerprint_function_best_effort", counting)
     text = counting(reader)
@@ -1330,31 +1469,953 @@ def test_the_definition_of_an_intrinsic_of_numba_or_numbox_is_never_walked(monke
     assert _call_lib_func._defn not in walked and structref.new._defn not in walked
 
 
-def test_a_module_attribute_that_holds_a_class_of_the_user_is_left_out():
-    # The fingerprint has no text for a class of the user or for an enum. Such an attribute is left out, the caller
-    # keeps its fingerprint, and a change of the value does not change it.
+def test_for_an_alias_a_function_that_reads_a_value_without_a_text_directly_on_a_module_has_no_fingerprint():
+    """For an alias, a function has no fingerprint if it reads a value without a text as ``helpers.op``.
+
+    The values are a class of the user's own that is not an enum, a named tuple class, and a function of the standard
+    library that no module holds under its own name. numba compiles such a value into code that reads it. ``@proxy`` and
+    ``cres`` compare the values of two bodies with one alias, so the fingerprint for an alias, which they compute with
+    ``_FOLD_NAMED_FOR_ALIAS``, does not leave such a value out. The caller then computes the weaker fingerprint, which
+    records the value. A tuple that holds a numba type has a text with ``_FOLD_NAMED_FOR_ALIAS``.
+
+    The walk leaves the value out in every other mode, and the function keeps its fingerprint. A struct method, a
+    formula or a derive that reads such a value through a module therefore stays cached. For an alias, two cases leave
+    the value out as well. If the code uses the attribute's name only on another object, the walk does not detect that
+    the code reads the value. A module of the standard library holds the same value in every process:
+    ``ctypes.c_double`` has a metaclass of its own, so it has no name.
+    """
     class Mine:
         pass
 
-    class Color(enum.Enum):
-        RED = 1
-
-    # A function of NumPy, numba, numbox or the standard library that no module holds under its own name has no name.
-    # numba does not compile it from its body, so it is left out as well. The body of such a function often reads a
-    # value without a fingerprint, and folding the body would then leave the caller without a cache.
     unnamed = types.FunctionType(heapq.nlargest.__code__, heapq.nlargest.__globals__)
     assert unnamed.__module__ == "heapq" and _named_value_text(unnamed) is None
     with pytest.raises(_Unfingerprintable):
         _canon_value(unnamed, set(), True)
 
     helpers = types.ModuleType("helpers")
-    f = _make("""
-        def f(x):
-            return helpers.op(x)
-    """, helpers=helpers)
-    for op in (Mine, Color, unnamed):
+    helpers.SCALE = 2.0
+    direct = _make("def f(x):\n    return helpers.op(x)\n", helpers=helpers)
+    by_name_only = _make("def f(x, other):\n    return helpers.SCALE * other.op(x)\n", helpers=helpers)
+    for op in (Mine, collections.namedtuple("Pair", "a b"), unnamed):
         helpers.op = op
-        assert "module_attrs" not in _fingerprint_function(f, set(), fold_named=True)
+        with pytest.raises(_Unfingerprintable):
+            _fingerprint_function(direct, set(), _FOLD_NAMED_FOR_ALIAS)
+        for fold_named in (True, _FOLD_NAMED_FOR_ALIAS):
+            assert ";module_attrs=[helpers.SCALE=2.0]" in _fingerprint_function(by_name_only, set(), fold_named)
+        for fold_named in (False, True, _FOLD_NAMED_FOR_DIGEST):
+            assert "module_attrs" not in _fingerprint_function(direct, set(), fold_named)
+
+    helpers.op = (float64, 1)
+    assert "module_attrs" not in _fingerprint_function(direct, set(), True)
+    assert ";module_attrs=[helpers.op=tuple[numbatype(" in _fingerprint_function(direct, set(), _FOLD_NAMED_FOR_ALIAS)
+    assert "module_attrs" not in _fingerprint_function(direct, set(), _FOLD_NAMED_FOR_DIGEST)
+
+    supplied = _make("def f(x):\n    return ctypes.c_double\n", ctypes=ctypes)
+    assert _named_value_text(ctypes.c_double) is None
+    for fold_named in (True, _FOLD_NAMED_FOR_ALIAS):
+        assert "module_attrs" not in _fingerprint_function(supplied, set(), fold_named)
+
+
+def test_the_weaker_fingerprint_holds_a_placeholder_for_a_class_that_a_function_reads_directly_on_a_module():
+    """With ``for_alias``, a class of the user's own that ``helpers.K`` holds gets a placeholder.
+
+    The class is also appended to ``opaque``. ``@proxy`` compares the values in ``opaque`` to distinguish a second body
+    from the same body registered twice. Two bodies that differ only in the class have equal fingerprints. If the class
+    were left out, their lists would be equal too, and ``@proxy`` would give both bodies one name. The same holds for
+    the class that a submodule holds. A class whose name the code uses only on another object gets no placeholder.
+    Without ``for_alias``, the class is left out, as it is in the fingerprint of a struct method.
+    """
+    left, right = collections.namedtuple("Left", "a b"), collections.namedtuple("Right", "b a")
+    helpers = types.ModuleType("helpers")
+    helpers.sub = types.ModuleType("helpers.sub")
+    f = _make("def f(x):\n    return helpers.K(x, x).a + helpers.sub.K(x, x).a\n", helpers=helpers)
+    by_name_only = _make("def f(x, other):\n    return helpers.sub.SCALE * other.K(x)\n", helpers=helpers)
+    helpers.sub.SCALE = 2.0
+    texts = []
+    for first, second in ((left, right), (right, left)):
+        helpers.K, helpers.sub.K = first, second
+        opaque = []
+        texts.append(_fingerprint_function_best_effort(f, opaque, fold_module_attrs=True, for_alias=True))
+        assert opaque == [first, second]
+        for reader, options in ((by_name_only, {"for_alias": True}), (f, {})):
+            opaque = []
+            assert "<opaque" not in _fingerprint_function_best_effort(reader, opaque, fold_module_attrs=True, **options)
+            assert opaque == []
+    assert texts[0] == texts[1]
+    assert ";module_attrs=[helpers.K=<opaque:type>;helpers.sub.K=<opaque:type>]" in texts[0]
+    assert "module_attrs" not in _fingerprint_function_best_effort(f, [])
+
+
+def test_for_an_alias_the_weaker_fingerprint_walks_a_helper_without_a_text():
+    """With ``for_alias``, a helper without a text is walked as the function itself is, and gets no placeholder.
+
+    The helper reads ``math.sin`` and a class of the user's own, each by a bare name, and a second class as
+    ``helpers.K``. The text of the body holds ``math.sin``, so two bodies whose helpers differ only in that function
+    have two texts. ``opaque`` holds the two classes and not the helper. Two bodies whose helpers are different objects
+    with the same code and the same classes therefore match, as the two bodies of a reloaded module do. The helper is a
+    plain function, a jitted function, an element of a tuple, a ``@vectorize`` function or a ``cres`` function. Without
+    ``for_alias``, the helper gets one placeholder, and the helper itself is appended to ``opaque``.
+
+    The text of a jitted helper also holds the helper's options and the signatures that it was declared with. A list
+    that holds a helper gets one placeholder, because numba compiles no function that reads a list in a global. A helper
+    that the body reaches through a module, as in ``tools.step(x)`` or ``tools.TABLE[0](x)``, is walked in the same way.
+    """
+    from numbox.utils.highlevel import cres
+
+    pair = collections.namedtuple("Pair", "a b")
+    helpers = types.ModuleType("helpers")
+    helpers.K = collections.namedtuple("Other", "a b")
+
+    def bodies(op):
+        plain = _make("def f(x):\n    return P(OP(x), x).a + helpers.K(x, x).a\n", OP=op, P=pair, helpers=helpers)
+        return [
+            _make("def f(x):\n    return helper(x)\n", helper=plain),
+            _make("def f(x):\n    return helper(x)\n", helper=njit(plain)),
+            _make("def f(x):\n    return TABLE[0](x)\n", TABLE=(njit(plain),)),
+            _make("def f(x):\n    return helper(x)\n", helper=vectorize(plain)),
+            _make("def f(x):\n    return helper(x)\n", helper=cres(float64(float64))(plain)),
+        ]
+
+    for one, again, other in zip(bodies(math.sin), bodies(math.sin), bodies(math.cos)):
+        texts, left_out = [], []
+        for body in (one, again, other):
+            opaque = []
+            texts.append(_fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True))
+            left_out.append(opaque)
+        assert "OP=builtin(math.sin)" in texts[0] and "helpers.K=<opaque:type>" in texts[0]
+        assert texts[0] == texts[1] != texts[2]
+        assert left_out == [[pair, helpers.K]] * 3
+        assert _opaque_values_match(left_out[0], left_out[1])
+
+        opaque = []
+        weaker = _fingerprint_function_best_effort(one, opaque, fold_module_attrs=True)
+        assert "builtin(math.sin)" not in weaker and len(opaque) == 1 and opaque[0] is not pair
+
+    def text_of(helper):
+        body = _make("def f(x):\n    return helper(x)\n", helper=helper)
+        return _fingerprint_function_best_effort(body, [], fold_module_attrs=True, for_alias=True)
+
+    plain = _make("def f(x):\n    return P(x, x).a\n", P=pair)
+    texts = [text_of(njit(plain)), text_of(njit(fastmath=True)(plain)), text_of(njit(float64(float64))(plain))]
+    assert len(set(texts)) == 3 and "signatures=[" in texts[2]
+
+    table, opaque = [njit(plain)], []
+    body = _make("def f(x):\n    return TABLE[0](x)\n", TABLE=table)
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "TABLE=<opaque:list>" in text and len(opaque) == 1 and opaque[0] is table
+
+    def through_a_module(op):
+        tools = types.ModuleType("tools")
+        tools.step = njit(_make("def f(x):\n    return P(OP(x), x).a\n", OP=op, P=pair))
+        tools.TABLE = (tools.step,)
+        return [_make(source, tools=tools) for source in (
+            "def f(x):\n    return tools.step(x)\n", "def f(x):\n    return tools.TABLE[0](x)\n")]
+
+    for one, other in zip(through_a_module(math.sin), through_a_module(math.cos)):
+        opaque = []
+        texts = [_fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+                 for body in (one, other)]
+        assert "OP=builtin(math.sin)" in texts[0] and texts[0] != texts[1] and opaque == [pair, pair]
+
+
+def test_for_an_alias_the_weaker_fingerprint_ends_the_walk_of_two_helpers_that_call_each_other():
+    """Two helpers without a text that call each other are each walked once.
+
+    The helper that the walk meets again has the number of its first meeting in place of its body. ``opaque`` holds
+    the class that the first helper reads once.
+    """
+    pair = collections.namedtuple("Pair", "a b")
+    ns = {"P": pair}
+    exec("def a(x):\n    return b(x) if x > 0 else P(x, x).a\n\n\ndef b(x):\n    return a(x - 1.0)\n", ns)  # nosec B102
+    body = _make("def f(x):\n    return helper(x)\n", helper=ns["a"])
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "function-besteffort(ref(0))" in text and text.count("function-besteffort(") == 3
+    assert opaque == [pair]
+
+
+def test_for_an_alias_a_plain_helper_is_described_by_its_registration():
+    """The text of a plain helper holds the options of ``@register_jitable``, or numbox compares the helper.
+
+    numba compiles a call of a plain function with the options that ``@register_jitable`` was given. The text holds
+    them, so two helpers with the same code and the same options match, and ``opaque`` does not hold the helper. A
+    helper with an ``@overload`` of the user's own is appended to ``opaque`` after the class that it reads, because no
+    text describes the implementation. Two bodies with two such helpers do not match. The helper is appended at every
+    meeting. It is therefore also appended where the walk met its code before, as the Python function of a jitted
+    helper.
+    """
+    from numba.extending import overload, register_jitable
+
+    pair = collections.namedtuple("Pair", "a b")
+    source = "def f(x):\n    return 1.0 / P(x, x).a\n"
+
+    def text_of(helper, calls="helper(x)"):
+        body = _make(f"def f(x):\n    return {calls}\n", helper=helper, again=helper)
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True), opaque
+
+    plain = text_of(_make(source, P=pair))
+    assert plain == text_of(register_jitable(_make(source, P=pair))) and plain[1] == [pair]
+    assert ";jitable=" not in plain[0] and ";inline=" not in plain[0]
+    numpy_model = text_of(register_jitable(error_model="numpy")(_make(source, P=pair)))
+    inlined = text_of(register_jitable(inline="always")(_make(source, P=pair)))
+    assert ";jitable=dict['error_model':'numpy'])" in numpy_model[0] and ";inline=always)" in inlined[0]
+    typed = text_of(register_jitable(locals={"x": float32})(_make(source, P=pair)))
+    retyped = text_of(register_jitable(locals={"x": float64})(_make(source, P=pair)))
+    assert ";locals=[x:" in typed[0] and typed[0] != retyped[0]
+    assert numpy_model[1] == inlined[1] == typed[1] == [pair]
+
+    def stub():
+        function = _make(source, P=pair)
+        overload(function)(lambda x: lambda x: x)
+        return function
+
+    first, second = stub(), stub()
+    (one, left_out), (other, also_left_out) = text_of(first), text_of(second)
+    assert one == other == plain[0] and left_out == [pair, first] and also_left_out == [pair, second]
+    assert not _opaque_values_match(left_out, also_left_out)
+    assert text_of(first, "again(x) + helper(x)")[1] == [pair, first, first]
+    jitted_first = _make("def f(x):\n    return a_jitted(x) + helper(x)\n", a_jitted=njit(first), helper=first)
+    opaque = []
+    text = _fingerprint_function_best_effort(jitted_first, opaque, fold_module_attrs=True, for_alias=True)
+    assert opaque == [pair, first] and "function-besteffort(ref(0))" in text
+    registered_twice = register_jitable(error_model="numpy")(_make(source, P=pair))
+    overload(registered_twice)(lambda x: lambda x: x)
+    assert text_of(registered_twice) == (plain[0], [pair, registered_twice])
+
+
+def test_for_an_alias_a_helper_keeps_what_numba_compiled_it_with_where_the_walk_meets_its_function_again():
+    """A jitted helper without a text has the options and the types that it was declared with in its text.
+
+    Each variant below compiles one Python function to different code: a declared signature, an option, ``locals``,
+    and a ``cres`` function with another signature, option or ``locals``. The texts of the variants all differ where
+    the body calls one helper. They also all differ where the body first calls another helper over the same Python
+    function. The walk then gives the second helper a number in place of the body of the function, and the text keeps
+    the rest.
+
+    The number names the Python function. Two bodies that differ only in which of two helpers a third name holds have
+    two texts, although the two helpers have the same code and the bodies leave out the same classes.
+
+    A helper that was declared with a type without a text, such as a deferred type, is appended to ``opaque``. So is a
+    helper that compiles with a pipeline that is not a class. Two bodies whose helpers differ only in such a type or
+    in such a pipeline have one text, and their values in ``opaque`` do not match.
+    """
+    import functools
+
+    from numbox.utils.highlevel import cres
+
+    def step(pair):
+        return _make("def f(x):\n    t = x\n    return P(t, x).a\n", P=pair)
+
+    def text_of(*helpers):
+        names = [f"h{i}" for i in range(len(helpers))]
+        source = "def f(x):\n    return " + " + ".join(f"{name}(x)" for name in names) + "\n"
+        body = _make(source, **dict(zip(names, helpers)))
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True), opaque
+
+    variants = [
+        njit, njit(float32(float32)), njit(float64(float64)), njit(error_model="numpy"), njit(locals={"t": float32}),
+        njit(pipeline_class=type("Own", (Compiler,), {})),
+        cres(float32(float32)), cres(float64(float64)), cres(float64(float64), error_model="numpy"),
+        cres(float64(float64), locals={"t": float32}),
+    ]
+    plain = step(collections.namedtuple("Pair", "a b"))
+    alone = [text_of(variant(plain))[0] for variant in variants]
+    again = [text_of(njit(plain), variant(plain))[0] for variant in variants]
+    assert len(set(alone)) == len(variants) and len(set(again)) == len(variants)
+    assert all(text.count("-besteffort(ref(0)") == 1 for text in again)
+
+    first, second = (njit(step(collections.namedtuple("Pair", "a b"))) for _ in range(2))
+    (one, left_out), (other, also_left_out) = text_of(first, second, first), text_of(first, second, second)
+    assert "dispatcher-besteffort(ref(0);" in one and "dispatcher-besteffort(ref(1);" in other
+    assert _opaque_values_match(left_out, also_left_out) and one != other
+
+    pair = collections.namedtuple("Pair", "a b")
+    for variant in (lambda: njit(locals={"t": deferred_type()}), lambda: njit(pipeline_class=functools.partial(Compiler))):
+        helpers = [variant()(step(pair)) for _ in range(2)]
+        (one, left_out), (other, also_left_out) = text_of(helpers[0]), text_of(helpers[1])
+        assert one == other and left_out == [pair, helpers[0]] and also_left_out == [pair, helpers[1]]
+        assert not _opaque_values_match(left_out, also_left_out)
+
+
+def test_for_an_alias_a_helper_that_the_definition_of_an_intrinsic_reads_first_keeps_its_module_attributes():
+    """A helper without a text is walked with the module attributes that it reads wherever the walk meets it first.
+
+    The body calls an intrinsic and a helper, and the definition of the intrinsic reads the same helper. The walk
+    reaches the helper in the definition first, and it folds ``cfg.K`` for the helper there. Two bodies whose helpers
+    differ only in ``cfg.K`` have two texts.
+    """
+    pair = collections.namedtuple("Pair", "a b")
+
+    def body(scale):
+        cfg = types.ModuleType("cfg")
+        cfg.K = scale
+        helper = njit(_make("def f(x):\n    return P(x, x).a * cfg.K\n", P=pair, cfg=cfg))
+        ns = {"helper": helper}
+        exec("def d(typingctx, x):\n    return helper.nopython_signatures[0], None\n", ns)  # nosec B102
+        return _make("def f(x):\n    return a_first(x) + helper(x)\n", a_first=intrinsic(ns["d"]), helper=helper)
+
+    texts = [_fingerprint_function_best_effort(body(k), [], fold_module_attrs=True, for_alias=True) for k in (2.0, 3.0)]
+    assert "cfg.K=2.0" in texts[0] and "dispatcher-besteffort(ref(" in texts[0] and texts[0] != texts[1]
+
+
+@pytest.mark.parametrize("for_alias", [False, True])
+def test_the_weaker_fingerprint_folds_the_module_attributes_that_the_definition_of_an_intrinsic_reads(for_alias):
+    """With ``fold_module_attrs``, the text of an ``@intrinsic`` holds the module attributes that its definition reads.
+
+    The definition reads ``cfg.K`` when numba compiles a caller of the intrinsic, so two callers that numba compiles
+    with two values of ``cfg.K`` run different code. ``digest`` passes ``fold_module_attrs``, and ``@proxy`` and
+    ``cres`` pass ``for_alias`` as well. Without ``fold_module_attrs``, the text leaves the attribute out, as it does
+    for an attribute that the function itself reads.
+    """
+    cfg = types.ModuleType("cfg")
+    ns = {"cfg": cfg}
+    exec("def d(typingctx, x):\n"  # nosec B102 - a fixed test snippet
+         "    def codegen(context, builder, sig, args):\n"
+         "        return context.get_constant(sig.return_type, cfg.K)\n"
+         "    return x(x), codegen\n", ns)
+    body = _make("def f(x):\n    return scale(x)\n", scale=intrinsic(ns["d"]))
+    texts = []
+    for value in (2.0, 3.0):
+        cfg.K = value
+        texts.append(_fingerprint_function_best_effort(body, [], fold_module_attrs=True, for_alias=for_alias))
+    assert "cfg.K=2.0" in texts[0] and "cfg.K=3.0" in texts[1]
+    assert "cfg.K" not in _fingerprint_function_best_effort(body, [], for_alias=for_alias)
+
+
+def test_for_an_alias_a_chain_of_helpers_deeper_than_the_recursion_limit_ends_in_a_placeholder():
+    """The walk of a chain of several hundred helpers without a text returns, as the walk of a chain of intrinsics does.
+
+    Each helper calls the next, and the last one reads a class of the user's own, so no helper has a text. The helper
+    at which the walk exceeds the recursion limit gets the placeholder of its type and is appended to ``opaque``. The
+    walk can also fail at that depth for another value that the helper reads. That value then gets a placeholder too.
+    """
+    ns = {"P": collections.namedtuple("Pair", "a b")}
+    source = "".join(f"def h{i}(x):\n    return h{i + 1}(x)\n\n\n" for i in range(400))
+    exec(source + "def h400(x):\n    return P(x, x).a\n", ns)  # nosec B102 - a fixed test snippet
+    body = _make("def f(x):\n    return helper(x)\n", helper=ns["h0"])
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert text.count("function-besteffort(") > 10 and "<opaque:function>" in text
+    assert [value.__name__ for value in opaque if type(value) is types.FunctionType][0].startswith("h")
+
+
+_LINKED_PAIR = collections.namedtuple("Pair", "a b")
+
+
+def _linked(kind, op, offset=0.0, rows=None):
+    """Return a ``@guvectorize`` function, a ``@stencil`` function or a jitclass whose code calls ``op``.
+
+    The code also reads a named tuple class, which has no text, and adds ``offset``. The jitclass calls ``op`` in a
+    static method and reads the class in a method, so a walk that enters only its first function does not reach ``op``.
+    ``rows`` replaces the Python function of the ``@guvectorize`` function.
+    """
+    from numba.experimental import jitclass
+
+    names = {"OP": op, "P": _LINKED_PAIR}
+    if kind == "guvectorize":
+        return guvectorize("(n)->(n)")(rows or _make(f"def f(x, out):\n    out[0] = P(OP(x[0]), x[0]).a + {offset}\n",
+                                                     **names))
+    if kind == "stencil":
+        return stencil(_make(f"def f(a):\n    return P(OP(a[0]), a[0]).a + {offset}\n", **names))
+    exec(textwrap.dedent(f"""
+        class Op:
+            def __init__(self):
+                pass
+
+            def apply(self, x):
+                return P(x, x).a
+
+            @staticmethod
+            def static(x):
+                return OP(x) + {offset}
+    """), names)  # nosec B102 - a fixed test snippet
+    return jitclass([])(names["Op"])
+
+
+@pytest.mark.parametrize("kind, name", [("guvectorize", "gufunc"), ("stencil", "stencil"), ("jitclass", "jitclass")])
+def test_for_an_alias_the_weaker_fingerprint_walks_each_function_that_numba_links_into_the_caller(kind, name):
+    """With ``for_alias``, the text holds what the code of a ``@guvectorize`` function, a ``@stencil`` function or a
+    jitclass reads.
+
+    numba compiles the kernel of a ``@guvectorize`` or ``@stencil`` function and each method of a jitclass, and links
+    the code into the body that calls it. The walk enters each of these functions as it enters the body. Two bodies
+    whose linked functions differ only in ``math.sin`` and ``math.cos``, or only in a constant, therefore have two
+    texts. No text describes how numba compiles the value itself, so ``opaque`` holds the value, and after it the class
+    that the linked function reads. Two bodies that call the same value match. Two bodies that call two values with the
+    same code have one text and do not match. A value that the body reads twice is walked once, and so is a value that
+    the body reaches through a module. Without ``for_alias``, the value gets one placeholder.
+    """
+    def text_of(value, source="def f(x):\n    return helper(x)\n", **options):
+        tools = types.ModuleType("tools")
+        tools.linked = value
+        body = _make(source, helper=value, again=value, tools=tools)
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, **options), opaque
+
+    sine = _linked(kind, math.sin)
+    placeholder = f"<opaque:{type(sine).__name__}>"
+    (text, left_out), (same, also_left_out) = text_of(sine, for_alias=True), text_of(sine, for_alias=True)
+    assert f"helper={name}-besteffort(" in text and "OP=builtin(math.sin)" in text and placeholder not in text
+    assert text == same and left_out == [sine, _LINKED_PAIR] and _opaque_values_match(left_out, also_left_out)
+
+    twin, twin_left_out = text_of(_linked(kind, math.sin), for_alias=True)
+    assert twin == text and not _opaque_values_match(left_out, twin_left_out)
+    assert text_of(_linked(kind, math.cos), for_alias=True)[0] != text
+    assert text_of(_linked(kind, math.sin, 1.0), for_alias=True)[0] != text
+
+    twice, twice_left_out = text_of(sine, "def f(x):\n    return again(x) + helper(x)\n", for_alias=True)
+    assert f"again={name}-besteffort(" in twice and f"helper={name}-ref(0)" in twice
+    assert twice_left_out == [sine, _LINKED_PAIR]
+    through_a_module, module_left_out = text_of(sine, "def f(x):\n    return tools.linked(x)\n", for_alias=True)
+    assert f"tools.linked={name}-besteffort(" in through_a_module and "OP=builtin(math.sin)" in through_a_module
+    assert module_left_out == [sine, _LINKED_PAIR]
+
+    weaker, weaker_left_out = text_of(sine)
+    assert f"helper={placeholder}" in weaker and "builtin(math.sin)" not in weaker and weaker_left_out == [sine]
+
+
+def _linked_reader(kind, scale, op):
+    """Return a ``@guvectorize`` function, a ``@stencil`` function or a jitclass whose code reads ``cfg.SCALE``.
+
+    ``cfg`` is a module that holds ``scale``. The code also calls a jitted helper that calls ``op`` and reads a named
+    tuple class, so the helper has no text.
+    """
+    from numba.experimental import jitclass
+
+    cfg = types.ModuleType("cfg")
+    cfg.SCALE = scale
+    names = {"cfg": cfg, "step": njit(_make("def f(x):\n    return P(OP(x), x).a\n", OP=op, P=_LINKED_PAIR))}
+    if kind == "guvectorize":
+        return guvectorize("(n)->(n)")(_make("def f(x, out):\n    out[0] = step(x[0]) * cfg.SCALE\n", **names))
+    if kind == "stencil":
+        return stencil(_make("def f(a):\n    return step(a[0]) * cfg.SCALE\n", **names))
+    exec(textwrap.dedent("""
+        class Op:
+            def __init__(self):
+                pass
+
+            def apply(self, x):
+                return step(x) * cfg.SCALE
+    """), names)  # nosec B102 - a fixed test snippet
+    return jitclass([])(names["Op"])
+
+
+@pytest.mark.parametrize("kind", ["guvectorize", "stencil", "jitclass"])
+def test_for_an_alias_a_linked_function_keeps_its_module_attributes_and_its_helpers(kind):
+    """With ``for_alias``, the text holds what a linked function reads through a module and what its helper reads.
+
+    The kernel of a ``@guvectorize`` or ``@stencil`` function, or the method of a jitclass, reads ``cfg.SCALE`` and
+    calls a jitted helper without a text. The walk enters the linked function as it enters the body: it folds the
+    attributes that the function reads on a module, and it enters the helpers of the function. Two bodies whose linked
+    functions differ only in the value of ``cfg.SCALE`` therefore have two texts. Two bodies whose linked functions
+    differ only in the function that the helper calls have two texts as well.
+    """
+    def text_of(scale, op):
+        body = _make("def f(x):\n    return helper(x)\n", helper=_linked_reader(kind, scale, op))
+        return _fingerprint_function_best_effort(body, [], fold_module_attrs=True, for_alias=True)
+
+    text = text_of(1.0, math.sin)
+    assert "cfg.SCALE=" in text and "OP=builtin(math.sin)" in text
+    assert text == text_of(1.0, math.sin)
+    assert text != text_of(3.0, math.sin) and text != text_of(1.0, math.cos)
+
+
+@pytest.mark.parametrize("source", [
+    pytest.param("def f(x):\n    return helpers.op().apply(x)\n", id="directly"),
+    pytest.param("def f(x):\n    h = helpers\n    return h.op().apply(x)\n", id="local variable"),
+    pytest.param("def f(x, h=helpers):\n    return h.op().apply(x)\n", id="default argument"),
+])
+def test_for_an_alias_the_walk_enters_a_jitclass_on_a_module_however_the_code_reaches_the_module(source):
+    """For an alias, the text holds the code of each method of a jitclass that a module holds.
+
+    The code reads the class directly on the module, on the module in a local variable, or on the module in a default
+    argument. numba links the methods into the code in all three cases. For an alias, the function therefore has no
+    fingerprint, and the weaker fingerprint holds what each method reads. Two bodies whose classes differ only in the
+    function that a static method calls have two texts. The walk leaves the class out in every other mode, and the
+    function keeps its fingerprint.
+    """
+    def body_over(op):
+        helpers = types.ModuleType("helpers")
+        helpers.op = _linked("jitclass", op)
+        return _make(source, helpers=helpers), helpers.op
+
+    body, klass = body_over(math.sin)
+    with pytest.raises(_Unfingerprintable):
+        _fingerprint_function(body, set(), _FOLD_NAMED_FOR_ALIAS)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "op=jitclass-besteffort(" in text and "OP=builtin(math.sin)" in text and opaque == [klass, _LINKED_PAIR]
+    assert text != _fingerprint_function_best_effort(body_over(math.cos)[0], [], fold_module_attrs=True, for_alias=True)
+    for fold_named in (False, True, _FOLD_NAMED_FOR_DIGEST):
+        assert "module_attrs" not in _fingerprint_function(body, set(), fold_named)
+
+
+def test_for_an_alias_a_linked_function_that_the_walk_meets_twice_is_walked_once():
+    """The Python function of a ``@guvectorize`` function and of a jitted helper is walked once if it is one function.
+
+    The body calls a jitted function and a ``@guvectorize`` function that were built from one Python function. The
+    walk takes the globals in the order of their names. The value that it meets second holds the number of the first
+    meeting in place of the code, whichever of the two the walk meets first.
+    """
+    rows = _make("def f(x, out):\n    out[0] = P(x[0], x[0]).a\n", P=_LINKED_PAIR)
+    linked = _linked("guvectorize", None, rows=rows)
+
+    def text_of(source):
+        body = _make(source, a_jitted=njit(rows), helper=linked, z_jitted=njit(rows))
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True), opaque
+
+    text, opaque = text_of("def f(x):\n    return a_jitted(x) + helper(x)\n")
+    assert "a_jitted=dispatcher-besteffort(besteffort(" in text and "helper=gufunc-besteffort(ref(0))" in text
+    assert opaque == [_LINKED_PAIR, linked]
+    text, opaque = text_of("def f(x):\n    return helper(x) + z_jitted(x)\n")
+    assert "helper=gufunc-besteffort(besteffort(" in text and "z_jitted=dispatcher-besteffort(ref(1);" in text
+    assert opaque == [linked, _LINKED_PAIR]
+
+
+def test_for_an_alias_the_walk_ends_for_jitclasses_whose_methods_read_the_classes():
+    """Two jitclasses whose methods read each other are each walked once, and so is one whose method reads itself.
+
+    A method reads its class through the global that holds the class, so the walk meets the class again inside one of
+    its own methods. The class then has the number of its first meeting in place of its methods, and ``opaque`` holds
+    each class once.
+    """
+    from numba.experimental import jitclass
+
+    names = {}
+    exec(textwrap.dedent("""
+        class First:
+            def __init__(self):
+                pass
+
+            def other(self):
+                return Second()
+
+
+        class Second:
+            def __init__(self):
+                pass
+
+            def other(self):
+                return First()
+
+            def same(self):
+                return Second()
+    """), names)  # nosec B102 - a fixed test snippet
+    first = names["First"] = jitclass([])(names["First"])
+    second = names["Second"] = jitclass([])(names["Second"])
+    body = _make("def f():\n    return helper()\n", helper=first)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert text.count("jitclass-besteffort(") == 2 and "First=jitclass-ref(0)" in text
+    assert "Second=jitclass-ref(3)" in text and opaque == [first, second]
+
+
+def test_for_an_alias_a_linked_function_that_numba_keeps_under_another_name_leaves_one_placeholder():
+    """A ``@stencil`` function whose kernel numbox cannot find gets one placeholder, as it does without ``for_alias``.
+
+    ``_compiled_functions`` returns ``None`` for a function that the installed version of numba keeps under a name
+    that numbox does not know. The walk then has no code to enter. The value gets the placeholder of its type and is
+    appended to ``opaque`` once, so numbox still compares two bodies that call two such values.
+    """
+    window = _linked("stencil", math.sin)
+    window.kernel_ir = None
+    body = _make("def f(x):\n    return helper(x)\n", helper=window)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "helper=<opaque:StencilFunc>" in text and "builtin(math.sin)" not in text and opaque == [window]
+
+
+def test_for_an_alias_a_jitclass_with_one_method_that_numbox_cannot_find_leaves_one_placeholder():
+    """A jitclass gets one placeholder if numbox cannot find the function of one of its methods.
+
+    ``_compiled_functions`` returns ``None`` for the method ``apply`` here, and a function for each other method of
+    the class. The walk then enters none of them, so the text does not hold ``math.sin``, which the static method
+    calls. The class gets the placeholder of its type and is appended to ``opaque`` once.
+    """
+    klass = _linked("jitclass", math.sin)
+    klass.class_type.jit_methods["apply"] = object()
+    body = _make("def f(x):\n    return helper().apply(x)\n", helper=klass)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "helper=<opaque:JitClassType>" in text and "builtin(math.sin)" not in text and opaque == [klass]
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_the_text_of_a_named_tuple_holds_the_names_of_its_fields(fold_named):
+    """Two named tuples with the same elements have two texts if their classes order the fields differently.
+
+    numba compiles ``cfg.a`` to a read of the element at the position of ``a``. The two classes have one name, so only
+    the names of the fields separate the texts. A function that reads such a tuple by a bare name, as a module
+    attribute or in its closure, gets another fingerprint with the other class. A tuple and a list keep the text that
+    they had. For an alias, the same holds for a named tuple without a text, which the weaker fingerprint walks.
+    """
+    first, second = collections.namedtuple("Pair", "a b"), collections.namedtuple("Pair", "b a")
+    assert _canon_value(first(1.0, 2.0), set(), fold_named) == "Pair(a,b)[1.0,2.0]"
+    assert _canon_value(second(1.0, 2.0), set(), fold_named) == "Pair(b,a)[1.0,2.0]"
+    assert _canon_value((1.0, [2.0]), set(), fold_named) == "tuple[1.0,list[2.0]]"
+
+    def readers(cfg):
+        helpers = types.ModuleType("helpers")
+        helpers.CFG = cfg
+        return [
+            _make("def f(x):\n    return x + CFG.a\n", CFG=cfg),
+            _make("def f(x):\n    return x + helpers.CFG.a\n", helpers=helpers),
+            _make("def make(cfg):\n    def f(x):\n        return x + cfg.a\n    return f\n\n\nf = make(CFG)\n", CFG=cfg),
+        ]
+
+    for one, other in zip(readers(first(1.0, 2.0)), readers(second(1.0, 2.0))):
+        texts = [_fingerprint_function(f, set(), fold_named) for f in (one, other)]
+        assert "Pair(a,b)[1.0,2.0]" in texts[0] and "Pair(b,a)[1.0,2.0]" in texts[1]
+
+    if fold_named == _FOLD_NAMED_FOR_ALIAS:
+        helper = njit(_make("def f(x):\n    return P(x, x).a\n", P=first))
+        texts = [_fingerprint_function_best_effort(
+            _make("def f(x):\n    return TABLE.a(x)\n", TABLE=cls(helper, helper)), [], fold_module_attrs=True,
+            for_alias=True) for cls in (first, second)]
+        assert "TABLE=Pair(a,b)[dispatcher-besteffort(" in texts[0] and "TABLE=Pair(b,a)[" in texts[1]
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_the_text_of_a_cres_function_holds_the_options_and_the_locals_that_it_was_compiled_with(fold_named):
+    """Two ``cres`` functions over one Python function have two texts if an option or ``locals`` differs.
+
+    numba compiles different code for another option or for other ``locals``, as it does for another signature.
+    Without ``fold_named``, the text leaves ``locals`` out, as the text of a dispatcher does.
+    """
+    from numbox.utils.highlevel import cres
+
+    plain = _make("def f(x):\n    t = x\n    return t / x\n")
+    variants = [
+        cres(float64(float64)), cres(float32(float32)), cres(float64(float64), error_model="numpy"),
+        cres(float64(float64), locals={"t": float32}),
+    ]
+    texts = [_canon_value(variant(plain), set(), fold_named) for variant in variants]
+    assert all(text.startswith("cresfunc(") for text in texts)
+    assert len(set(texts[:3])) == 3 and "'error_model':'numpy'" in texts[2]
+    assert (texts[3] != texts[0]) == bool(fold_named) and (";locals=[t:" in texts[3]) == bool(fold_named)
+    assert _canon_value(variants[2](plain), set(), fold_named) == texts[2]
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_the_text_of_a_plain_function_holds_the_options_that_register_jitable_was_given(fold_named):
+    """Two plain functions with the same code have two texts if ``@register_jitable`` was given other options for one.
+
+    numba compiles a call of such a function with the options and with the ``inline`` setting. The options can hold
+    ``locals`` and a ``pipeline_class``. The text holds the types in ``locals`` and the name of the class, as the text
+    of a jitted function does. A function that ``@register_jitable`` registered without options keeps the text of a
+    function without a registration. So does a function with an ``@overload`` of the user's own or with an option
+    without a text, because no text describes the implementation of the overload or the option.
+    """
+    import functools
+
+    from numba.core.typing.templates import AbstractTemplate, builtin_registry
+    from numba.extending import overload, register_jitable
+
+    from numbox.utils.fingerprint import _jitable_text, _type_identity
+
+    source = "def f(x):\n    return 1.0 / x\n"
+    plain, default, stub, both = _make(source), register_jitable(_make(source)), _make(source), _make(source)
+    overload(stub)(lambda x: lambda x: x)
+    register_jitable(both)
+    overload(both)(lambda x: lambda x: x)
+    costed = register_jitable(inline=lambda *args: True)(_make(source))
+    without_a_text = register_jitable(locals={"y": deferred_type()})(_make(source))
+    typed_by_hand = _make(source)
+    builtin_registry.register_global(typed_by_hand, typing_key="typed_by_hand")(AbstractTemplate)
+    numpy_model = register_jitable(error_model="numpy")(_make(source))
+    inlined = register_jitable(inline="always")(_make(source))
+    not_a_class = register_jitable(pipeline_class=functools.partial(Compiler))(_make(source))
+    as_the_default = register_jitable(locals={}, pipeline_class=Compiler)(_make(source))
+    unchanged = (plain, default, as_the_default, stub, both, costed, without_a_text, typed_by_hand, not_a_class)
+    texts = [_canon_value(function, set(), fold_named) for function in unchanged]
+    assert len(set(texts)) == 1 and ";jitable=" not in texts[0] and ";inline=" not in texts[0]
+    assert _canon_value(numpy_model, set(), fold_named) == texts[0][:-1] + ";jitable=dict['error_model':'numpy'])"
+    assert _canon_value(inlined, set(), fold_named) == texts[0][:-1] + ";inline=always)"
+    own = type("Own", (Compiler,), {})
+    typed, typed_again, retyped = (register_jitable(locals={"x": ty})(_make(source)) for ty in (float32, float32, float64))
+    locals_text = f";locals=[x:{_type_identity(float32)[0]}];variables=[x]"
+    typed_texts = [_canon_value(function, set(), fold_named) for function in (typed, typed_again)]
+    assert typed_texts == [texts[0][:-1] + locals_text + ")"] * 2
+    assert _jitable_text(retyped) not in ("", None, locals_text)
+    pipeline_text = f";pipeline={own.__module__}.Own"
+    assert _jitable_text(register_jitable(pipeline_class=own)(_make(source))) == pipeline_text
+    all_given = register_jitable(
+        inline="always", error_model="numpy", nopython=True, locals={"x": float32}, pipeline_class=own)(_make(source))
+    assert _jitable_text(all_given) == f";jitable=dict['error_model':'numpy']{locals_text}{pipeline_text};inline=always"
+    assert [_jitable_text(function) for function in unchanged] == ["", "", "", None, None, None, None, None, None]
+
+
+def test_a_registered_function_has_no_registration_text_if_numba_names_the_wrapper_differently(monkeypatch):
+    """Without the code of numba's wrapper, no registered function has a text for its registration.
+
+    numbox finds the ``@overload`` function of ``@register_jitable`` by its name inside numba. If a version of numba
+    names it differently, numbox cannot distinguish ``@register_jitable`` from another ``@overload``. The text of a
+    registered function then stays the text of its code, and the alias walk compares the function itself.
+    """
+    from numba.extending import register_jitable
+
+    from numbox.utils.fingerprint import _jitable_text
+
+    assert fingerprint._JITABLE_OVERLOAD_CODE is not None
+    registered = register_jitable(error_model="numpy")(_make("def f(x):\n    return 1.0 / x\n"))
+    assert _jitable_text(registered) == ";jitable=dict['error_model':'numpy']"
+    monkeypatch.setattr(fingerprint, "_JITABLE_OVERLOAD_CODE", None)
+    assert _jitable_text(registered) is None and _jitable_text(_make("def f(x):\n    return x\n")) == ""
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_the_text_of_a_vectorize_function_holds_its_identity(fold_named):
+    """Two ``@vectorize`` functions over one Python function have two texts if their identities differ.
+
+    numba compiles the identity into a caller of ``reduce``, which uses the identity as the initial value of the
+    result. A function without an identity keeps the text that it had. Without ``fold_named``, the text leaves the
+    identity out, as it leaves out the declared loops.
+    """
+    plain = _make("def f(a, b):\n    return a + b\n")
+    makers = (vectorize, vectorize(identity=0), vectorize(identity=1), vectorize(identity="reorderable"),
+              vectorize([float64(float64, float64)], identity=1))
+    texts = [_canon_value(make(plain), set(), fold_named) for make in makers]
+    assert all(text.startswith("dufunc(") for text in texts)
+    assert texts[3] == texts[0] and ";identity=" not in texts[0]
+    assert (len(set(texts[:3])) == 3) == bool(fold_named)
+    assert texts[2].endswith(";identity=1)") == bool(fold_named)
+    assert texts[4].endswith(";loops=[dd->d];identity=1)") == bool(fold_named)
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_the_text_of_a_jitted_function_names_a_pipeline_class_of_its_own(fold_named):
+    """The text of a dispatcher or a ``cres`` function names the ``pipeline_class`` that the function compiles with.
+
+    The pipeline is code that determines what numba compiles, so two such functions over one Python function can compile
+    to different code. The text holds the name of the class and of its module. A function that compiles with numba's
+    default pipeline keeps its text. A pipeline that is not a class has no text. Without ``fold_named``, the text
+    leaves the pipeline out, as it leaves out the ``locals``. A class of the main script has the module ``__mp_main__``
+    in a ``spawn`` worker. The text names its module ``__main__`` in the script and in the worker, as an alias does.
+    """
+    import functools
+
+    from numbox.utils.highlevel import cres
+
+    own, other = type("Own", (Compiler,), {}), type("Other", (Compiler,), {})
+    plain = _make("def f(x):\n    return x + 1.0\n")
+    for decorate in (njit, functools.partial(cres, float64(float64))):
+        default, named, renamed, not_a_class = (decorate(**options)(plain) for options in (
+            {}, {"pipeline_class": own}, {"pipeline_class": other}, {"pipeline_class": functools.partial(Compiler)}))
+        text = _canon_value(default, set(), fold_named)
+        if fold_named:
+            assert _canon_value(named, set(), fold_named) == f"{text[:-1]};pipeline={own.__module__}.Own)"
+            assert _canon_value(renamed, set(), fold_named) == f"{text[:-1]};pipeline={own.__module__}.Other)"
+            with pytest.raises(_Unfingerprintable):
+                _canon_value(not_a_class, set(), fold_named)
+        else:
+            assert [_canon_value(jitted, set(), fold_named) for jitted in (named, renamed, not_a_class)] == [text] * 3
+    with_the_default = njit(pipeline_class=Compiler)(plain)
+    assert _canon_value(with_the_default, set(), fold_named) == _canon_value(njit(plain), set(), fold_named)
+    of_the_script = [type("Own", (Compiler,), {"__module__": module}) for module in ("__main__", "__mp_main__")]
+    in_the_script, in_a_worker = (_canon_value(njit(pipeline_class=cls)(plain), set(), fold_named) for cls in of_the_script)
+    assert in_the_script == in_a_worker and (";pipeline=__main__.Own)" in in_the_script) == bool(fold_named)
+
+
+def test_an_enum_class_has_the_text_of_the_names_and_values_of_its_members():
+    """``_canon_value`` describes an enum class by its members, and a member of an enum by its name and value.
+
+    numba compiles the value of a member into the code that names the member. Two classes with one name therefore
+    have different texts if a member has another value, and the same text if only the order of the members differs.
+    A second name for a member is in the text, because the code can use either name. A member that is also an int
+    has the text of its repr. A class has no text if the value of a member has none.
+    """
+    first = enum.Enum("Color", {"RED": 1, "GREEN": 2})
+    reordered = enum.Enum("Color", {"GREEN": 2, "RED": 1})
+    changed = enum.Enum("Color", {"RED": 1, "GREEN": 3})
+    renamed = enum.Enum("Color", {"RED": 1, "LIME": 2})
+    assert _canon_value(first, set()) == "enumclass(Color;GREEN=2,RED=1)"
+    assert _canon_value(reordered, set()) == _canon_value(first, set())
+    assert _canon_value(changed, set()) == "enumclass(Color;GREEN=3,RED=1)"
+    assert _canon_value(renamed, set()) == "enumclass(Color;LIME=2,RED=1)"
+    assert _canon_value(enum.Enum("Color", {"RED": 1, "ROSE": 1}), set()) == "enumclass(Color;RED=1,ROSE=1)"
+    assert _canon_value(enum.Enum("Shade", {"DARK": (0.5, "d")}), set()) == "enumclass(Shade;DARK=tuple[0.5,'d'])"
+
+    assert _canon_value(first.GREEN, set()) == "enummember(Color.GREEN=2)"
+    assert _canon_value(changed.GREEN, set()) == "enummember(Color.GREEN=3)"
+    level = enum.IntEnum("Level", {"LOW": 1})
+    assert _canon_value(level, set()) == "enumclass(Level;LOW=1)"
+    assert _canon_value(level.LOW, set()) == repr(level.LOW)
+
+    odd = enum.Enum("Odd", {"A": object()})
+    for value in (odd, odd.A):
+        with pytest.raises(_Unfingerprintable):
+            _canon_value(value, set())
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
+def test_the_fingerprint_of_a_function_follows_the_members_of_an_enum_class_that_it_reads(fold_named):
+    """A function that reads an enum class gets another fingerprint when a member of the class has another value.
+
+    The function reads the class by a bare name, as a module attribute, or as a member that a module attribute holds.
+    The two classes have one name, so only the value of the member separates the texts. A class whose member has a value
+    without a text is treated as other data without a text. It is left out of the module attributes. For an alias, its
+    reader has no fingerprint.
+    """
+    def texts(scale):
+        helpers = types.ModuleType("helpers")
+        helpers.K, helpers.MEMBER = scale, scale.A
+        by_name = _make("def f(x):\n    return x * K.A.value\n", K=scale)
+        by_module = _make("def f(x):\n    return x * helpers.K.A.value\n", helpers=helpers)
+        by_member = _make("def f(x):\n    return x * helpers.MEMBER.value\n", helpers=helpers)
+        return [_fingerprint_function(f, set(), fold_named) for f in (by_name, by_module, by_member)]
+
+    two, three = texts(enum.Enum("Scale", {"A": 2.0})), texts(enum.Enum("Scale", {"A": 3.0}))
+    assert "globals=[K=enumclass(Scale;A=2.0)]" in two[0] and "globals=[K=enumclass(Scale;A=3.0)]" in three[0]
+    assert ";module_attrs=[helpers.K=enumclass(Scale;A=2.0)]" in two[1]
+    assert ";module_attrs=[helpers.K=enumclass(Scale;A=3.0)]" in three[1]
+    assert ";module_attrs=[helpers.MEMBER=enummember(Scale.A=2.0)]" in two[2]
+    assert ";module_attrs=[helpers.MEMBER=enummember(Scale.A=3.0)]" in three[2]
+
+    helpers = types.ModuleType("helpers")
+    helpers.K = enum.Enum("Odd", {"A": object()})
+    reads_odd = _make("def f(x):\n    return x * helpers.K.A.value\n", helpers=helpers)
+    if fold_named == _FOLD_NAMED_FOR_ALIAS:
+        with pytest.raises(_Unfingerprintable):
+            _fingerprint_function(reads_odd, set(), fold_named)
+    else:
+        assert "module_attrs" not in _fingerprint_function(reads_odd, set(), fold_named)
+
+
+def test_the_walk_for_an_alias_records_each_enum_class_that_it_meets():
+    """``_canon_value`` appends each enum class that it meets to the list in ``_ENUM_CLASSES_MET``, if one is set.
+
+    Two enum classes with one qualified name and the same members have one text, and numba compiles them as two types.
+    ``@proxy`` and ``cres`` therefore compare the classes that the walks of two bodies met. The list holds the class of
+    a member too, also of a member that is an int and has the text of its repr. Two functions that differ only in
+    which of two such classes a global holds have one text and two lists. Without a list, the walk records nothing.
+    A walk that is not for an alias records nothing either, because it can run inside the walk for an alias.
+    """
+    from numbox.utils.fingerprint import _ENUM_CLASSES_MET
+
+    fixed, other = enum.Enum("Scale", {"A": 1}), enum.Enum("Scale", {"A": 1})
+    level = enum.IntEnum("Level", {"LOW": 1})
+    helpers = types.ModuleType("helpers")
+    helpers.MEMBER = fixed.A
+    source = "def f(x):\n    return x if K.A is FIXED.A else x + helpers.MEMBER.value + LOW\n"
+
+    def walk(scale):
+        reads = _make(source, K=scale, FIXED=fixed, LOW=level.LOW, helpers=helpers)
+        met = []
+        token = _ENUM_CLASSES_MET.set(met)
+        try:
+            return _fingerprint_function(reads, set(), _FOLD_NAMED_FOR_ALIAS), met
+        finally:
+            _ENUM_CLASSES_MET.reset(token)
+
+    (text, met), (text_again, met_again), (text_of_other, met_of_other) = walk(fixed), walk(fixed), walk(other)
+    assert text == text_again == text_of_other
+    assert met == met_again and set(met) == {fixed, level}
+    assert len(met_of_other) == len(met) and set(met_of_other) == {fixed, other, level}
+    assert _ENUM_CLASSES_MET.get() is None
+    _fingerprint_function(_make(source, K=other, FIXED=fixed, LOW=level.LOW, helpers=helpers), set(), _FOLD_NAMED_FOR_ALIAS)
+    assert _ENUM_CLASSES_MET.get() is None
+    met = []
+    token = _ENUM_CLASSES_MET.set(met)
+    try:
+        for fold_named in (False, True, _FOLD_NAMED_FOR_DIGEST):
+            _canon_value((fixed, fixed.A, level.LOW), set(), fold_named)
+    finally:
+        _ENUM_CLASSES_MET.reset(token)
+    assert met == [], "a walk that is not for an alias recorded its classes in the list of the walk around it"
+
+
+@pytest.mark.parametrize("first, second, text", [
+    (math.sin, math.cos, "builtin(math.sin)"),
+    (np.sin, np.cos, "ufunc(numpy.sin)"),
+    (np.sum, np.prod, "named(numpy.sum)"),
+    (np.float32, np.float64, "class(numpy.float32)"),
+    (float32, float64, "numbatype("),
+    (lowlevel._load_at, lowlevel._store_at, "named(numbox.utils.lowlevel._load_at)"),
+])
+def test_for_an_alias_a_value_that_numba_compiles_by_its_identity_has_a_text_wherever_a_function_reads_it(
+        first, second, text):
+    """With ``_FOLD_NAMED_FOR_ALIAS``, two functions that differ only in such a value have two fingerprints.
+
+    The function reads the value in a global, in its closure, as a default or in a tuple. It can also read the value
+    through a helper that it calls, which is a plain function or a jitted one. The value is a builtin function, a ufunc,
+    a function or a class of NumPy, a numba type or an ``@intrinsic`` of numbox. With ``fold_named`` alone, the function
+    has no fingerprint, so a struct method, a formula or a derive that reads the value by a bare name still compiles
+    without a cache.
+    """
+    def readers(value):
+        helper = _make("def f(x):\n    return K(x)\n", K=value)
+        return [
+            _make("def f(x):\n    return K(x)\n", K=value),
+            _make("def make(k):\n    def f(x):\n        return k(x)\n    return f\n\n\nf = make(K)\n", K=value),
+            _make("def f(x, k=K):\n    return k(x)\n", K=value),
+            _make("def f(x):\n    return K[0](x)\n", K=(value,)),
+            _make("def f(x):\n    return helper(x)\n", helper=helper),
+            _make("def f(x):\n    return helper(x)\n", helper=njit(helper)),
+        ]
+
+    for one, other in zip(readers(first), readers(second)):
+        with pytest.raises(_Unfingerprintable):
+            _fingerprint_function(one, set(), True)
+        texts = [_fingerprint_function(f, set(), _FOLD_NAMED_FOR_ALIAS) for f in (one, other)]
+        assert text in texts[0] and texts[0] != texts[1]
+
+
+def test_for_an_alias_a_value_without_a_name_or_a_type_of_every_process_still_has_no_fingerprint(monkeypatch):
+    """``_identity_text`` describes no value that another process could not identify by the text.
+
+    These are a class of the user's own, a ufunc that the user built, and a builtin function that its module no longer
+    holds under the function's name. A numba type that names an object of the process by its address is another such
+    value.
+    """
+    pair = collections.namedtuple("Pair", ["a", "b"])
+    replaced = math.sqrt
+    monkeypatch.setattr(math, "sqrt", math.sin)
+    for value in (pair, np.frompyfunc(abs, 1, 1), replaced, deferred_type()):
+        assert _identity_text(value) is None
+        with pytest.raises(_Unfingerprintable):
+            _canon_value(value, set(), _FOLD_NAMED_FOR_ALIAS)
+
+
+def test_for_an_alias_the_weaker_fingerprint_names_such_a_value_and_keeps_a_placeholder_for_any_other():
+    """With ``for_alias``, the weaker fingerprint holds the name of a builtin function and no placeholder for it.
+
+    The function also reads a class of the user's own, which has no fingerprint, so only the weaker fingerprint
+    describes the function. Without ``for_alias``, both values get a placeholder and both are appended to ``opaque``.
+    With it, only the class is appended.
+    """
+    pair = collections.namedtuple("Pair", ["a", "b"])
+    f = _make("def f(x):\n    return K(x) + P(x, x).a\n", K=math.sin, P=pair)
+
+    opaque = []
+    text = _fingerprint_function_best_effort(f, opaque, fold_module_attrs=True)
+    assert "K=<opaque:builtin_function_or_method>;P=<opaque:type>" in text
+    assert opaque == [math.sin, pair]
+
+    opaque = []
+    text = _fingerprint_function_best_effort(f, opaque, fold_module_attrs=True, for_alias=True)
+    assert "K=builtin(math.sin);P=<opaque:type>" in text
+    assert opaque == [pair]
+
+
+def test_for_an_alias_the_definition_of_an_intrinsic_of_the_user_holds_a_numba_type_that_it_reads():
+    """With ``for_alias``, two intrinsics whose definitions differ only in a numba type have two texts.
+
+    Without ``for_alias`` they have one text. The definition reads the type by a bare name. The weaker fingerprint walks
+    the definition function, and without ``for_alias`` the type gets a placeholder there.
+    """
+    def reader(ty):
+        ns = {"T": ty}
+        exec("def d(typingctx, x):\n    return T(x), None\n", ns)  # nosec B102 - a fixed test snippet
+        return _make("def f(x):\n    return I(x)\n", I=intrinsic(ns["d"]))
+
+    weaker = [_fingerprint_function_best_effort(reader(ty), fold_module_attrs=True) for ty in (float32, float64)]
+    for_alias = [_fingerprint_function_best_effort(reader(ty), fold_module_attrs=True, for_alias=True)
+                 for ty in (float32, float64)]
+    assert weaker[0] == weaker[1] and "T=<opaque:Float>" in weaker[0]
+    assert for_alias[0] != for_alias[1] and "T=numbatype(" in for_alias[0]
 
 
 def test_a_module_attribute_that_holds_a_numba_type_or_a_dtype_object_is_folded_by_the_identity_of_the_type():
@@ -1919,3 +2980,113 @@ def test_a_live_alias_is_still_folded():
     assert _canon_value(uncollided.as_func, set()) == f"proxyfunc({uncollided._numbox_proxy_alias})", (
         "the function value of an uncollided binding stopped folding by its alias"
     )
+
+
+def test_the_best_effort_walk_folds_module_attributes_only_when_asked():
+    """With ``fold_module_attrs``, the best-effort fingerprint changes with what a module attribute holds.
+
+    Without it, the text holds no module attribute, as before, so the callers that do not ask for it keep the text
+    that they had. With it, the text holds a number by its value and a ufunc by its name.
+    """
+    helpers = types.ModuleType("helpers")
+
+    def f(x):
+        return helpers.op(x) * helpers.K
+
+    def text(fold):
+        return _fingerprint_function_best_effort(f, fold_module_attrs=fold)
+
+    helpers.op, helpers.K = np.sin, 2.0
+    plain, folded = text(False), text(True)
+    assert "module_attrs" not in plain
+    assert "helpers.K=2.0" in folded and "helpers.op=ufunc(numpy.sin)" in folded
+    helpers.K = 3.0
+    assert text(False) == plain and "helpers.K=3.0" in text(True)
+    helpers.op = np.cos
+    assert text(False) == plain and "helpers.op=ufunc(numpy.cos)" in text(True)
+
+
+def test_the_best_effort_walk_gives_a_module_attribute_without_a_fingerprint_a_placeholder():
+    """With ``fold_module_attrs``, a module attribute without a fingerprint gets a placeholder.
+
+    The value is also appended to ``opaque``. Two bodies that differ only in such an attribute have one text. The
+    values in ``opaque`` differ, so ``@proxy`` can distinguish the two bodies within one process, as it does for two
+    bodies that capture such values.
+    """
+    import ctypes
+
+    libm = open_libm()
+    if libm is None:
+        pytest.skip("No math library discoverable to take two distinct symbol addresses from")
+    proto = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double)
+    helpers = types.ModuleType("helpers")
+
+    def f(x):
+        return helpers.fp(x)
+
+    texts, opaques = [], []
+    for symbol in (libm.floor, libm.ceil):
+        helpers.fp = proto(ctypes.cast(symbol, ctypes.c_void_p).value)
+        opaque = []
+        texts.append(_fingerprint_function_best_effort(f, opaque, fold_module_attrs=True))
+        assert opaque and opaque[-1] is helpers.fp, "the attribute's value did not join the opaque values"
+        opaques.append(opaque)
+    assert "helpers.fp=<opaque:" in texts[0]
+    assert texts[0] == texts[1]
+    assert not _opaque_values_match(*opaques)
+
+
+def test_the_best_effort_walk_folds_a_helper_with_the_module_attributes_that_the_helper_reads():
+    """With ``fold_module_attrs``, the text of a jitted helper that the function calls holds what the helper reads.
+
+    The function reads no module attribute itself. Its helper calls ``helpers.op``, and numba compiles the ufunc that
+    the attribute holds into the helper and so into the function.
+    """
+    helpers = types.ModuleType("helpers")
+
+    @njit
+    def helper(x):
+        return helpers.op(x)
+
+    def f(x):
+        return helper(x)
+
+    texts = {}
+    for fold in (False, True):
+        texts[fold] = []
+        for op in (np.sin, np.cos):
+            helpers.op = op
+            texts[fold].append(_fingerprint_function_best_effort(f, fold_module_attrs=fold))
+    assert texts[False][0] == texts[False][1]
+    assert texts[True][0] != texts[True][1]
+
+
+def test_the_module_attribute_walk_asks_opaque_text_for_a_value_that_it_would_leave_out_or_raise_for():
+    """With ``opaque_text``, the module-attribute walk folds the text that the callback gives a value without a fingerprint.
+
+    Without the callback, the walk leaves out data without a fingerprint, such as a tuple that holds a numba type, and
+    it raises for an ``@intrinsic`` of the user's. The callback receives each such value in the order of the walk.
+    """
+    helpers = types.ModuleType("helpers")
+    helpers.T = (float32,)
+
+    @intrinsic
+    def g(typingctx, x):
+        def codegen(context, builder, sig, args):
+            return args[0]
+        return x(x), codegen
+
+    helpers.g = g
+    asked = []
+
+    def opaque_text(value):
+        asked.append(value)
+        return "<asked>"
+
+    namespace = {"helpers": helpers}
+    text = _fingerprint_module_attrs({"T", "g"}, namespace, set(), True, opaque_text)
+    assert text == ";module_attrs=[helpers.T=<asked>;helpers.g=<asked>]"
+    assert asked == [helpers.T, helpers.g]
+    assert _fingerprint_module_attrs({"T"}, namespace, set(), True) == ""
+    with pytest.raises(_Unfingerprintable):
+        _fingerprint_module_attrs({"g"}, namespace, set(), True)
