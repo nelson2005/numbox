@@ -95,6 +95,12 @@ jobs:
         pip install -e .
     - name: Lint with flake8
       run: flake8 . --count --show-source --statistics
+    # numba 0.63 to 0.65 use LLVM 20, which aborts on some loops when compiling for a Neoverse V2 or V3 CPU.
+    - name: Compile for a generic CPU (arm, numba 0.63.1)
+      if: matrix.arch == 'ubuntu-24.04-arm' && matrix.numba-version == '0.63.1'
+      run: |
+        lscpu
+        echo "NUMBA_CPU_NAME=generic" >> $GITHUB_ENV
     - name: Test with pytest
       run: |
         pytest --durations=20 --cov=numbox --cov-report=term-missing
